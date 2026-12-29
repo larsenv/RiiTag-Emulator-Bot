@@ -29,6 +29,9 @@ const switchRpcApplicationIds = new Set(
         ? config.switchRpcApplicationIds.map(id => id.toString())
         : []
 );
+const switchGameNameAliases = (config && typeof config.switchGameNameAliases === 'object')
+    ? config.switchGameNameAliases
+    : {};
 
 var pool = mysql.createPool({
   host     : config.host,
@@ -57,6 +60,48 @@ const bot = new Client({
     partials: [Partials.Message, Partials.Channel, Partials.Reaction]
 });
 
+// Simple cooldown cache to prevent duplicate rapid updates for the same user/game
+const switchUpdateCache = new Map();
+function shouldSkipSwitchUpdate(userId, gameName, cooldownMs = 120000) {
+    if (!userId || !gameName) return false;
+    const key = `${userId}:${gameName.toLowerCase()}`;
+    const now = Date.now();
+    const last = switchUpdateCache.get(key) || 0;
+    if (now - last < cooldownMs) {
+        return true;
+    }
+    switchUpdateCache.set(key, now);
+    return false;
+}
+
+// Helper: send Switch update, try gameName first; if 400 \"Game not found.\", try alias TitleID if vorhanden; danach fallback mit \"game\"
+async function sendSwitchUpdate(key, gameName, options = {}) {
+    const source = options?.source;
+    const appId = options?.appId;
+    const assetsLargeText = options?.assetsLargeText;
+    const endpoint = `${RIITAG_BASE_URL}/switch`;
+    // Map optional alias-Namen und normalisieren (Uppercase, Trim, Mehrfach-Leerzeichen entfernen, Sonderzeichen vereinheitlichen)
+    const aliasName = switchGameNameAliases[gameName] || gameName;
+    const normalizedName = aliasName
+        .replace(/\s+/g, ' ')
+        .trim()
+        .toUpperCase()
+        .replace(/[™®]/g, '');
+    const firstParams = { key, gameName: normalizedName };
+    if (source) firstParams.source = source;
+    if (appId) firstParams.appId = appId;
+    if (assetsLargeText) firstParams.assetsLargeText = assetsLargeText;
+    try {
+        const res = await axios.get(endpoint, { params: firstParams });
+        return res.status === 200;
+    } catch (error) {
+        const status = error.response?.status;
+        const data = typeof error.response?.data === 'string' ? error.response.data : JSON.stringify(error.response?.data);
+        console.log(`Switch update error (gameName): ${error.message} (status: ${status}, data: ${data})`);
+        return false;
+    }
+}
+
 async function registerSlashCommands() {
     if (!config.clientId) {
         console.warn("clientId fehlt in config.json – Slash-Commands werden nicht registriert.");
@@ -83,7 +128,7 @@ async function registerSlashCommands() {
     ];
 
     try {
-        //await rest.put(Routes.applicationCommands(config.clientId), { body: commands });
+        await rest.put(Routes.applicationCommands(config.clientId), { body: commands });
         console.log("Slash commands successfully registered.");
     } catch (error) {
         console.error("Registering slash commands failed:", error);
@@ -123,7 +168,7 @@ bot.on("presenceUpdate", (_, presence) => {
                     //console.log(url);
                     var res = await axios.get(encodeURI(url));
                     if (res.status == 200) {
-                        console.log(`${presence.user.username} is now playing ${activity.details}.`);
+                        console.log(`${presence.user.username} is now playing ${activity.details} on Dolphin Emulator.`);
                     } else {
                         console.log(`Request for ${presence.user.username} failed with response code ${res.status} for game ${activity.details}.`);
                     }
@@ -157,7 +202,7 @@ bot.on("presenceUpdate", (_, presence) => {
                     //console.log(url);
                     var res = await axios.get(encodeURI(url));
                     if (res.status == 200) {
-                        console.log(`${presence.user.username} is now playing ${currGame}.`);
+                        console.log(`${presence.user.username} is now playing ${currGame} on Citra.`);
                     } else {
                         console.log(`Request for ${presence.user.username} failed with response code ${res.status} for game ${currGame}.`);
                     }
@@ -181,7 +226,7 @@ bot.on("presenceUpdate", (_, presence) => {
                     //console.log(url);
                     var res = await axios.get(encodeURI(url));
                     if (res.status == 200) {
-                        console.log(`${presence.user.username} is now playing ${currGame}.`);
+                        console.log(`${presence.user.username} is now playing ${currGame} on Cemu.`);
                     } else {
                         console.log(`Request for ${presence.user.username} failed with response code ${res.status} for game ${currGame}.`);
                     }
@@ -204,7 +249,7 @@ bot.on("presenceUpdate", (_, presence) => {
                 //console.log(url);
                 var res = await axios.get(encodeURI(url));
                 if (res.status == 200) {
-                    console.log(`${presence.user.username} is now playing ${activity.state}.`);
+                    console.log(`${presence.user.username} is now playing ${activity.state} on Yuzu.`);
                 } else {
                     console.log(`Request for ${presence.user.username} failed with response code ${res.status} for game ${activity.state}} for yuzu.`);
                 }
@@ -224,7 +269,7 @@ bot.on("presenceUpdate", (_, presence) => {
                 //console.log(url);
                 var res = await axios.get(encodeURI(url));
                 if (res.status == 200) {
-                    console.log(`${presence.user.username} is now playing ${activity.state}.`);
+                    console.log(`${presence.user.username} is now playing ${activity.state} on Ryujinx.`);
                 } else {
                     console.log(`Request for ${presence.user.username} failed with response code ${res.status} for game ${activity.state}} for ryujinx.`);
                 }
@@ -247,17 +292,14 @@ bot.on("presenceUpdate", (_, presence) => {
                     return;
                 }
 
-                try {
-                    var url = `${RIITAG_BASE_URL}/switch?key=${key}&gameName=${currGame}`;
-                    //console.log(url);
-                    var res = await axios.get(encodeURI(url));
-                    if (res.status == 200) {
-                        console.log(`${presence.user.username} is now playing ${currGame}.`);
-                    } else {
-                        console.log(`Request for ${presence.user.username} failed with response code ${res.status} for game ${currGame}.`);
-                    }
-                } catch (error) {
-                    console.log(`Error occurred during the request for switch presence update: ${error.message}`);
+                if (shouldSkipSwitchUpdate(presence.user.id, currGame)) {
+                    console.log(`Skipped duplicate switch update for ${presence.user.username} - ${currGame}`);
+                    return;
+                }
+
+                const ok = await sendSwitchUpdate(key, currGame, {});
+                if (ok) {
+                    console.log(`${presence.user.username} is now playing ${currGame} on Nintendo Switch.`);
                 }
             } else {
                 console.log("No Game detected for switch presence update");
@@ -269,6 +311,10 @@ bot.on("presenceUpdate", (_, presence) => {
                 (activity.assets && typeof activity.assets.largeText === 'string' && /nintendo switch/i.test(activity.assets.largeText))
             )
         ) {
+        if(activity.applicationId === "463151177836658699") { return; }
+        if(activity.applicationId === "463097721130188830") { return; }
+        console.log('appId:', activity.applicationId, 'name:', activity.name, 'details:', activity.details, 'state:', activity.state, 'assets:', activity.assets, 'username:', presence.user.username);
+
             let currGame = activity.name;
             if (currGame) {
                 currGame = currGame.replace(/&/g, "%26").replace("\n", " ");
@@ -277,16 +323,17 @@ bot.on("presenceUpdate", (_, presence) => {
                     console.log(`${presence.user.username} does not have a registered account on RiiTag.`);
                     return;
                 }
-                try {
-                    var url = `${RIITAG_BASE_URL}/switch?key=${key}&gameName=${currGame}`;
-                    var res = await axios.get(encodeURI(url));
-                    if (res.status == 200) {
-                        console.log(`${presence.user.username} is now playing ${currGame}.`);
-                    } else {
-                        console.log(`Request for ${presence.user.username} failed with response code ${res.status} for game ${currGame}.`);
-                    }
-                } catch (error) {
-                    console.log(`Error occurred during the request for switch presence update (RPC app): ${error.message}`);
+                if (shouldSkipSwitchUpdate(presence.user.id, currGame)) {
+                    console.log(`Skipped duplicate switch update for ${presence.user.username} - ${currGame}`);
+                    return;
+                }
+                const ok = await sendSwitchUpdate(key, currGame, {
+                    source: 'RPC',
+                    appId: activity.applicationId,
+                    assetsLargeText: activity.assets?.largeText
+                });
+                if (ok) {
+                    console.log(`${presence.user.username} is now playing ${currGame} on unknown Switch RPC app.`);
                 }
             } else {
                 console.log("No Game detected for switch presence update (RPC app)");
@@ -336,7 +383,9 @@ bot.on("interactionCreate", async interaction => {
         const status = error.response?.status;
         const message = status === 404
             ? "For this user no RiiTag was found."
-            : "An error occurred while retrieving the RiiTag.";
+            : (error.message === "Missing Permissions"
+                ? "You lack the permissions to upload images to this channel; therefore, the app cannot upload the RiiTag."
+                : "An error occurred while retrieving the RiiTag.");
 
         if (interaction.deferred || interaction.replied) {
             await interaction.editReply({ content: message });
