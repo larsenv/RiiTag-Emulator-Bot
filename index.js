@@ -16,6 +16,7 @@ const fs = require("fs");
 const axios = require("axios").default;
 const path = require("path");
 var mysql = require("mysql");
+const { isNxapiActivity, getNxapiGameName } = require("./nxapi");
 
 if (!fs.existsSync("./config.json")) {
     fs.copyFileSync("./config.template.json", "./config.json");
@@ -231,14 +232,25 @@ bot.on("presenceUpdate", (_, presence) => {
             } else {
                 console.log("No Game detected for ryujinx presence update");
             }
-        } else if (activity.name == "Nintendo Switch" || activity.name == "Switch") {
-            let currGame;
-            if (activity.name == "Nintendo Switch") {
-                currGame = activity.details;
+        } else if (isNxapiActivity(activity)) {
+            const currGame = getNxapiGameName(activity);
+            if (!currGame) return;
+            const key = await getKey(presence.user.id);
+            if (!key) {
+                console.log(`${presence.user.username} does not have a registered account on RiiTag.`);
+                return;
             }
-            if (activity.name == "Switch") {
-                currGame = activity.details.replace("Playing ", "");
+
+            try {
+                // URLSearchParams, because game names can contain &, # and +
+                const query = new URLSearchParams({ key, gameName: currGame });
+                await axios.get(`${RIITAG_BASE_URL}/switch?${query}`);
+                console.log(`${presence.user.username} is now playing ${currGame}.`);
+            } catch (error) {
+                console.log(`Error occurred during the request for nxapi presence update (${currGame}): ${error.message}`);
             }
+        } else if (activity.name == "Switch") {
+            let currGame = activity.details?.replace("Playing ", "");
             if (currGame) {
                 currGame = currGame.replace(/&/g, "%26").replace("\n", " ");
                 var key = await getKey(presence.user.id);
